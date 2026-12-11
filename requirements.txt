@@ -1,0 +1,3 @@
+requests
+python-dotenv
+pyTelegramBotAPI>=4.38.0,<5

@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 
+from datetime import datetime, timezone
 import json
 import os
 import threading
-from datetime import datetime, timezone
 
-import requests
+from telebot.types import (
+    InputRichBlockFooter,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    InputRichBlockTable,
+    InputRichMessage,
+    RichBlockTableCell,
+    RichTextBold,
+    RichTextCode,
+)
+
+from command._telegram import (
+    api_request,
+    edit_rich_payload,
+    send_rich_payload,
+)
 
 COMMAND = "connect"
 HELP = "Connect to a channel or group"
-
-API_BASE = "https://api.telegram.org/bot"
 
 _pending = set()
 _pending_thread = {}
@@ -22,16 +35,7 @@ CHAT_FILE = os.path.join(_PROJECT_ROOT, "chat.json")
 
 
 def _api(method, token, data):
-    url = f"{API_BASE}{token}/{method}"
-    try:
-        r = requests.post(url, json=data, timeout=10)
-        result = r.json()
-        if not result.get("ok"):
-            print(f"[connect] API {method} failed: {result}", flush=True)
-        return result
-    except Exception as e:
-        print(f"[connect] API {method} error: {e}", flush=True)
-        return None
+    return api_request(method, token, data, tag="connect")
 
 
 def _load_chats():
@@ -55,6 +59,75 @@ def _save_chats(data):
         return False
 
 
+def _connect_message(title, body_blocks, *, skip_entity_detection=True):
+    return InputRichMessage(
+        blocks=[
+            InputRichBlockSectionHeading(text=RichTextBold(title), size=1),
+            *body_blocks,
+        ],
+        skip_entity_detection=skip_entity_detection,
+    )
+
+
+def _management_message(data=None):
+    if data is None:
+        data = _load_chats()
+    chats = data.get("chats", [])
+    if not chats:
+        return _connect_message(
+            "Connected Chats",
+            [InputRichBlockParagraph(text="No connected chats yet.")],
+        )
+
+    rows = [
+        [
+            RichBlockTableCell(
+                text=RichTextBold("Chat"),
+                align="left",
+                valign="middle",
+                is_header=True,
+            ),
+            RichBlockTableCell(
+                text=RichTextBold("Type"),
+                align="left",
+                valign="middle",
+                is_header=True,
+            ),
+            RichBlockTableCell(
+                text=RichTextBold("Thread"),
+                align="right",
+                valign="middle",
+                is_header=True,
+            ),
+        ]
+    ]
+    for c in chats:
+        name = c.get("name", f"Chat {c['id']}")
+        ctype = c.get("type", "unknown")
+        thread_id = c.get("message_thread_id")
+        thread_cell = RichTextCode(str(thread_id)) if thread_id is not None else "—"
+        rows.append([
+            RichBlockTableCell(text=RichTextBold(name), align="left", valign="middle"),
+            RichBlockTableCell(text=RichTextCode(ctype), align="left", valign="middle"),
+            RichBlockTableCell(text=thread_cell, align="right", valign="middle"),
+        ])
+
+    return _connect_message(
+        "Connected Chats",
+        [
+            InputRichBlockTable(
+                cells=rows,
+                is_bordered=True,
+                is_striped=True,
+                is_compact=True,
+            ),
+            InputRichBlockFooter(
+                text="Tap a chat below to remove it, or add a new one."
+            ),
+        ],
+    )
+
+
 def _cancel_keyboard():
     return {
         "inline_keyboard": [
@@ -68,15 +141,18 @@ def _cancel_keyboard():
     }
 
 
-def _management_keyboard():
-    data = _load_chats()
+def _management_keyboard(data=None):
+    if data is None:
+        data = _load_chats()
     keyboard = []
     for c in data["chats"]:
         name = c.get("name", f"Chat {c['id']}")
         keyboard.append([
             {"text": f"✕ {name}", "callback_data": f"connect:remove:{c['id']}"}
         ])
-    keyboard.append([{"text": "Add new", "callback_data": "connect:add"}])
+    keyboard.append([
+        {"text": "Add new", "callback_data": "connect:add", "style": "primary"}
+    ])
     keyboard.append([{"text": "Cancel", "callback_data": "connect:cancel"}])
     return {"inline_keyboard": keyboard}
 
@@ -87,19 +163,31 @@ def run(message, bot_token):
     data = _load_chats()
 
     if data["chats"]:
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": "Connected chats:",
-            "reply_markup": _management_keyboard(),
-        })
+        _api(
+            "sendRichMessage",
+            bot_token,
+            send_rich_payload(
+                chat_id,
+                _management_message(data),
+                reply_markup=_management_keyboard(data),
+            ),
+        )
     else:
         with _lock:
             _pending.add(chat_id)
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": "Forward a message from a channel or group",
-            "reply_markup": _cancel_keyboard(),
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [
+                InputRichBlockParagraph(
+                    text="Forward a message from a channel or group to connect it."
+                )
+            ],
+        )
+        _api(
+            "sendRichMessage",
+            bot_token,
+            send_rich_payload(chat_id, rich_msg, reply_markup=_cancel_keyboard()),
+        )
     return ""
 
 
@@ -121,77 +209,153 @@ def handle_callback(callback_query, bot_token):
         with _lock:
             _pending.discard(chat_id)
             _pending_thread.pop(chat_id, None)
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": "Cancelled.",
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [InputRichBlockParagraph(text="Cancelled.")],
+        )
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(chat_id, message_id, rich_msg),
+        )
 
     elif action == "add":
         with _lock:
             _pending.add(chat_id)
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": "Forward a message from a channel or group",
-            "reply_markup": _cancel_keyboard(),
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [
+                InputRichBlockParagraph(
+                    text="Forward a message from a channel or group to connect it."
+                )
+            ],
+        )
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(
+                chat_id, message_id, rich_msg, reply_markup=_cancel_keyboard()
+            ),
+        )
 
     elif action == "remove":
-        target_id = int(parts[2])
-        data = _load_chats()
-        name = ""
-        for c in data["chats"]:
+        if len(parts) < 3:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
+        try:
+            target_id = int(parts[2])
+        except ValueError:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
+        chats_data = _load_chats()
+        name = f"Chat {target_id}"
+        for c in chats_data["chats"]:
             if c["id"] == target_id:
-                name = c.get("name", f"Chat {target_id}")
+                name = c.get("name", name)
                 break
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": f"Remove <b>{name}</b>?",
-            "parse_mode": "HTML",
-            "reply_markup": {
-                "inline_keyboard": [
-                    [
-                        {"text": "Yes", "callback_data": f"connect:confirm_remove:{target_id}"},
-                        {"text": "No", "callback_data": "connect:cancel_remove"},
+        rich_msg = _connect_message(
+            "Remove Chat",
+            [InputRichBlockParagraph(text=["Remove ", RichTextBold(name), "?"])],
+        )
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(
+                chat_id,
+                message_id,
+                rich_msg,
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "Yes",
+                                "callback_data": f"connect:confirm_remove:{target_id}",
+                                "style": "danger",
+                            },
+                            {
+                                "text": "No",
+                                "callback_data": "connect:cancel_remove",
+                            },
+                        ]
                     ]
-                ]
-            },
-        })
+                },
+            ),
+        )
 
     elif action == "confirm_remove":
-        target_id = int(parts[2])
-        data = _load_chats()
-        data["chats"] = [c for c in data["chats"] if c["id"] != target_id]
-        _save_chats(data)
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": "Removed.",
-        })
+        if len(parts) < 3:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
+        try:
+            target_id = int(parts[2])
+        except ValueError:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
+        chats_data = _load_chats()
+        removed_name = f"Chat {target_id}"
+        for c in chats_data["chats"]:
+            if c["id"] == target_id:
+                removed_name = c.get("name", removed_name)
+                break
+        chats_data["chats"] = [
+            c for c in chats_data["chats"] if c["id"] != target_id
+        ]
+        _save_chats(chats_data)
+        rich_msg = _connect_message(
+            "Connected Chats",
+            [
+                InputRichBlockParagraph(
+                    text=["✅ Removed ", RichTextBold(removed_name), "."]
+                )
+            ],
+        )
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(chat_id, message_id, rich_msg),
+        )
 
     elif action == "cancel_remove":
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": "Connected chats:",
-            "reply_markup": _management_keyboard(),
-        })
+        chats_data = _load_chats()
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(
+                chat_id,
+                message_id,
+                _management_message(chats_data),
+                reply_markup=_management_keyboard(chats_data),
+            ),
+        )
 
     elif action == "set_thread":
-        target_id = int(parts[2])
+        if len(parts) < 3:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
+        try:
+            target_id = int(parts[2])
+        except ValueError:
+            _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
+            return
         with _lock:
             _pending_thread[chat_id] = target_id
-        _api("editMessageText", bot_token, {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": "Send the numeric thread/topic ID for this chat.\nOr /cancel to abort.",
-        })
+        rich_msg = _connect_message(
+            "Set Thread ID",
+            [
+                InputRichBlockParagraph(
+                    text="Send the numeric thread/topic ID for this chat."
+                )
+            ],
+        )
+        _api(
+            "editMessageText",
+            bot_token,
+            edit_rich_payload(
+                chat_id, message_id, rich_msg, reply_markup=_cancel_keyboard()
+            ),
+        )
 
-    _api("answerCallbackQuery", bot_token, {
-        "callback_query_id": cb_id,
-    })
+    _api("answerCallbackQuery", bot_token, {"callback_query_id": cb_id})
 
 
 def _extract_source_chat(message):
@@ -239,24 +403,35 @@ def handle_forwarded(message, bot_token):
 
     target_id, target_name, target_type = _extract_source_chat(message)
     if not target_id:
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": (
-                "That doesn't look like a forwarded message from a "
-                "channel or group. Send /connect to try again."
-            ),
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [
+                InputRichBlockParagraph(
+                    text=(
+                        "That doesn't look like a forwarded message from a "
+                        "channel or group. Send /connect to try again."
+                    )
+                )
+            ],
+            skip_entity_detection=False,
+        )
+        _api("sendRichMessage", bot_token, send_rich_payload(chat_id, rich_msg))
         return True
 
     if target_type not in ("channel", "group", "supergroup"):
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": (
-                f"Unsupported chat type: <b>{target_type}</b>. "
-                "Please forward a message from a channel or group."
-            ),
-            "parse_mode": "HTML",
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [
+                InputRichBlockParagraph(
+                    text=[
+                        "Unsupported chat type: ",
+                        RichTextBold(target_type),
+                        ". Please forward a message from a channel or group.",
+                    ]
+                )
+            ],
+        )
+        _api("sendRichMessage", bot_token, send_rich_payload(chat_id, rich_msg))
         return True
 
     data = _load_chats()
@@ -281,23 +456,51 @@ def handle_forwarded(message, bot_token):
         data["chats"].append(entry)
 
     if _save_chats(data):
-        payload = {
-            "chat_id": chat_id,
-            "text": f"Connected to <b>{target_name}</b> ({target_type})",
-            "parse_mode": "HTML",
-        }
+        rich_msg = _connect_message(
+            "Connected",
+            [
+                InputRichBlockParagraph(
+                    text=[
+                        "✅ Connected to ",
+                        RichTextBold(target_name),
+                        " (",
+                        RichTextCode(target_type),
+                        ")",
+                    ]
+                ),
+                InputRichBlockFooter(
+                    text=["Chat ID: ", RichTextCode(str(target_id))]
+                ),
+            ],
+        )
+        reply_markup = None
         if target_type == "supergroup":
-            payload["reply_markup"] = {
+            reply_markup = {
                 "inline_keyboard": [
-                    [{"text": "Set Thread ID", "callback_data": f"connect:set_thread:{target_id}"}]
+                    [
+                        {
+                            "text": "Set Thread ID",
+                            "callback_data": f"connect:set_thread:{target_id}",
+                            "style": "primary",
+                        }
+                    ]
                 ]
             }
-        _api("sendMessage", bot_token, payload)
+        _api(
+            "sendRichMessage",
+            bot_token,
+            send_rich_payload(chat_id, rich_msg, reply_markup=reply_markup),
+        )
     else:
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": "Failed to save chat info. Check logs.",
-        })
+        rich_msg = _connect_message(
+            "Connect Chat",
+            [
+                InputRichBlockParagraph(
+                    text="❌ Failed to save chat info. Check logs."
+                )
+            ],
+        )
+        _api("sendRichMessage", bot_token, send_rich_payload(chat_id, rich_msg))
 
     return True
 
@@ -314,19 +517,31 @@ def handle_plain_text(message, bot_token):
         return False
 
     if text.lower() == "/cancel":
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": "Cancelled.",
-        })
+        rich_msg = _connect_message(
+            "Set Thread ID",
+            [InputRichBlockParagraph(text="Cancelled.")],
+        )
+        _api("sendRichMessage", bot_token, send_rich_payload(chat_id, rich_msg))
         return True
 
     try:
         thread_id = int(text)
     except ValueError:
-        _api("sendMessage", bot_token, {
-            "chat_id": chat_id,
-            "text": "Invalid thread ID. Send a number or /cancel.",
-        })
+        with _lock:
+            _pending_thread[chat_id] = target_id
+        rich_msg = _connect_message(
+            "Set Thread ID",
+            [
+                InputRichBlockParagraph(
+                    text="Invalid thread ID. Send a numeric ID or tap Cancel."
+                )
+            ],
+        )
+        _api(
+            "sendRichMessage",
+            bot_token,
+            send_rich_payload(chat_id, rich_msg, reply_markup=_cancel_keyboard()),
+        )
         return True
 
     data = _load_chats()
@@ -336,8 +551,13 @@ def handle_plain_text(message, bot_token):
             break
     _save_chats(data)
 
-    _api("sendMessage", bot_token, {
-        "chat_id": chat_id,
-        "text": f"Thread ID set to {thread_id}.",
-    })
+    rich_msg = _connect_message(
+        "Set Thread ID",
+        [
+            InputRichBlockParagraph(
+                text=["✅ Thread ID set to ", RichTextCode(str(thread_id)), "."]
+            )
+        ],
+    )
+    _api("sendRichMessage", bot_token, send_rich_payload(chat_id, rich_msg))
     return True

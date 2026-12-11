@@ -1,13 +1,13 @@
 ## Button Command (`/button`)
 
-- format message with button
+- Format rich messages (Telegram entities, Rich Markdown, or existing rich messages) with inline buttons using the Telegram Bot API `sendRichMessage` endpoint.
 
 ## Example Usage
 
-- Reply a message with `/button` command
+- Reply to a message with `/button` (or `/button [Text](buttonurl://[URL])` to attach buttons to any replied message)
 - Message after `/button` command
   ```txt
-  /button This is a message with button
+  /button This is a **rich** message with button
 
   [GitHub](buttonurl://[URL])
   ```

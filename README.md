@@ -92,5 +92,5 @@ CHAT_ID=your_numeric_chat_id
 
 ## Requirements
 - `python3`
-- `pip install requests python-dotenv`
+- `pip install -r requirements.txt` (`requests`, `python-dotenv`, `pyTelegramBotAPI>=4.38.0`)
 - A clipboard tool (`wl-clipboard`, `xclip`, or `xsel`)
